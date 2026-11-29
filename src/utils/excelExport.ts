@@ -1,11 +1,11 @@
 import { StockItem } from '../types';
-import { categorizeItem } from './stockGrouper';
 import { detectPackageSize } from './stockManager';
 
 export interface PurchaseOrderExportLine {
   displayNumber: number;
   name: string;
   categoryName?: string;
+  supplierName?: string;
   currentStock: number;
   minThreshold: number;
   orderQty: number;
@@ -188,12 +188,13 @@ function createZipArchive(files: { path: string; data: Uint8Array }[], now: Date
 function buildStylesXml(): string {
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-  <fonts count="5">
-    <font><sz val="11"/><color rgb="FF0F172A"/><name val="Arial"/></font>
-    <font><b/><sz val="14"/><color rgb="FFFFFFFF"/><name val="Arial"/></font>
-    <font><b/><sz val="10"/><color rgb="FF1E293B"/><name val="Arial"/></font>
-    <font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Arial"/></font>
-    <font><b/><sz val="11"/><color rgb="FF065F46"/><name val="Arial"/></font>
+  <fonts count="6">
+    <font><sz val="16"/><color rgb="FF0F172A"/><name val="Arial"/></font>
+    <font><b/><sz val="18"/><color rgb="FFFFFFFF"/><name val="Arial"/></font>
+    <font><b/><sz val="12"/><color rgb="FF1E293B"/><name val="Arial"/></font>
+    <font><b/><sz val="16"/><color rgb="FFFFFFFF"/><name val="Arial"/></font>
+    <font><b/><sz val="16"/><color rgb="FF065F46"/><name val="Arial"/></font>
+    <font><b/><sz val="16"/><color rgb="FF1E293B"/><name val="Arial"/></font>
   </fonts>
   <fills count="7">
     <fill><patternFill patternType="none"/></fill>
@@ -232,7 +233,7 @@ function buildStylesXml(): string {
     <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center" readingOrder="2" wrapText="1"/></xf>
     <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" readingOrder="2"/></xf>
     <xf numFmtId="0" fontId="4" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" readingOrder="2"/></xf>
-    <xf numFmtId="0" fontId="2" fillId="6" borderId="2" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" readingOrder="2" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="5" fillId="6" borderId="2" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" readingOrder="2" wrapText="1"/></xf>
   </cellXfs>
   <cellStyles count="1">
     <cellStyle name="Normal" xfId="0" builtinId="0"/>
@@ -259,7 +260,7 @@ export function buildPurchaseOrderXlsxBytes(
   const titleText = meta.isEmergencyMode
     ? `טופס הזמנת רכש (שעת חירום X3) — ${branchName}`
     : `טופס הזמנת רכש מהמחסן — ${branchName}`;
-  rowXmls.push(`<row r="1" ht="30" customHeight="1">${stringCell(0, 1, titleText, 1)}</row>`);
+  rowXmls.push(`<row r="1" ht="34" customHeight="1">${stringCell(0, 1, titleText, 1)}</row>`);
 
   // Row 2: Order Metadata
   const metaLeft = `מספר טופס: ${refNum}  |  תאריך הפקה: ${dateDisplay}`;
@@ -270,7 +271,7 @@ export function buildPurchaseOrderXlsxBytes(
     .filter(Boolean)
     .join('  |  ') || `סה"כ פריטים בטופס: ${lines.length}`;
   rowXmls.push(
-    `<row r="2" ht="24" customHeight="1">${stringCell(0, 2, metaLeft, 2)}${stringCell(1, 2, '', 2)}${stringCell(2, 2, '', 2)}${stringCell(3, 2, metaRight, 2)}${stringCell(4, 2, '', 2)}${stringCell(5, 2, '', 2)}</row>`
+    `<row r="2" ht="26" customHeight="1">${stringCell(0, 2, metaLeft, 2)}${stringCell(1, 2, '', 2)}${stringCell(2, 2, '', 2)}${stringCell(3, 2, metaRight, 2)}${stringCell(4, 2, '', 2)}${stringCell(5, 2, '', 2)}</row>`
   );
 
   // Row 3: Optional Notes / Summary
@@ -278,57 +279,64 @@ export function buildPurchaseOrderXlsxBytes(
     ? `הערות להזמנה: ${meta.notes.trim()}`
     : `סה"כ שורות להזמנה: ${lines.length}  |  סה"כ כמות כוללת: ${totalOrderQty}`;
   rowXmls.push(
-    `<row r="3" ht="22" customHeight="1">${stringCell(0, 3, notesText, 2)}${stringCell(1, 3, '', 2)}${stringCell(2, 3, '', 2)}${stringCell(3, 3, '', 2)}${stringCell(4, 3, '', 2)}${stringCell(5, 3, '', 2)}</row>`
+    `<row r="3" ht="24" customHeight="1">${stringCell(0, 3, notesText, 2)}${stringCell(1, 3, '', 2)}${stringCell(2, 3, '', 2)}${stringCell(3, 3, '', 2)}${stringCell(4, 3, '', 2)}${stringCell(5, 3, '', 2)}</row>`
   );
 
   // Row 4: Spacer
   rowXmls.push(`<row r="4" ht="10" customHeight="1"/>`);
 
-  // Row 5: Table Headers (6 compact printable columns)
+  // Row 5: Table Headers (6 compact printable columns: #, name, qty, unit, details, supplier)
   const headers = [
     "מס' במחסן",
-    'קטגוריה',
     'שם הפריט / מוצר',
     'כמות להזמנה',
     'יחידת הזמנה',
     'פירוט אריזה והערות',
+    'שם ספק',
   ];
   rowXmls.push(
-    `<row r="5" ht="26" customHeight="1">${headers.map((h, i) => stringCell(i, 5, h, 3)).join('')}</row>`
+    `<row r="5" ht="38" customHeight="1">${headers.map((h, i) => stringCell(i, 5, h, 3)).join('')}</row>`
   );
 
   // Data Rows (starting at row 6)
   const firstDataRow = 6;
+  const headerSupplier = meta.supplierName?.trim() || '';
   lines.forEach((line, idx) => {
     const r = firstDataRow + idx;
-    const cat = line.categoryName || categorizeItem(line.name).groupName;
     const pkgSz = line.packageSize || detectPackageSize(line.name);
     const detailsParts = [
       pkgSz && pkgSz > 1 ? `${pkgSz} יח' במארז` : '',
       line.note?.trim() || '',
     ].filter(Boolean);
+    const detailsText = detailsParts.join(' • ');
+    const supplierVal = line.supplierName?.trim() || headerSupplier;
+
+    const nameLines = Math.max(1, Math.ceil(line.name.length / 30));
+    const detailLines = Math.max(1, Math.ceil(detailsText.length / 18));
+    const supplierLines = Math.max(1, Math.ceil(supplierVal.length / 16));
+    const rowHeight = Math.max(28, Math.max(nameLines, detailLines, supplierLines) * 22 + 6);
 
     const cells = [
       numberCell(0, r, line.displayNumber, 5),
-      stringCell(1, r, cat, 4),
-      stringCell(2, r, line.name, 4),
-      numberCell(3, r, line.orderQty, 6),
-      stringCell(4, r, line.orderUnit || "יח'", 5),
-      stringCell(5, r, detailsParts.join(' • '), 4),
+      stringCell(1, r, line.name, 4),
+      numberCell(2, r, line.orderQty, 6),
+      stringCell(3, r, line.orderUnit || "יח'", 5),
+      stringCell(4, r, detailsText, 4),
+      stringCell(5, r, supplierVal, 4),
     ].join('');
 
-    rowXmls.push(`<row r="${r}" ht="22" customHeight="1">${cells}</row>`);
+    rowXmls.push(`<row r="${r}" ht="${rowHeight}" customHeight="1">${cells}</row>`);
   });
 
   // Totals Summary Row
   const lastDataRow = firstDataRow + Math.max(0, lines.length - 1);
   const summaryRow = firstDataRow + lines.length;
-  const sumFormula = lines.length > 0 ? `SUM(D${firstDataRow}:D${lastDataRow})` : '0';
+  const sumFormula = lines.length > 0 ? `SUM(C${firstDataRow}:C${lastDataRow})` : '0';
   rowXmls.push(
-    `<row r="${summaryRow}" ht="24" customHeight="1">${stringCell(0, summaryRow, 'סה"כ', 7)}${stringCell(1, summaryRow, '', 7)}${stringCell(2, summaryRow, `${lines.length} פריטים להזמנה`, 7)}${formulaCell(3, summaryRow, sumFormula, totalOrderQty, 7)}${stringCell(4, summaryRow, "יח'/אריזות", 7)}${stringCell(5, summaryRow, '', 7)}</row>`
+    `<row r="${summaryRow}" ht="30" customHeight="1">${stringCell(0, summaryRow, 'סה"כ', 7)}${stringCell(1, summaryRow, `${lines.length} פריטים להזמנה`, 7)}${formulaCell(2, summaryRow, sumFormula, totalOrderQty, 7)}${stringCell(3, summaryRow, "יח'/אריזות", 7)}${stringCell(4, summaryRow, '', 7)}${stringCell(5, summaryRow, '', 7)}</row>`
   );
 
-  const fitToHeightVal = lines.length <= 45 ? 1 : 0;
+  const fitToHeightVal = lines.length <= 36 ? 1 : 0;
 
   const sheetXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -340,14 +348,14 @@ export function buildPurchaseOrderXlsxBytes(
       <pane ySplit="5" topLeftCell="A6" activePane="bottomLeft" state="frozen"/>
     </sheetView>
   </sheetViews>
-  <sheetFormatPr defaultRowHeight="20"/>
+  <sheetFormatPr defaultRowHeight="28"/>
   <cols>
-    <col min="1" max="1" width="13.5" customWidth="1"/>
-    <col min="2" max="2" width="22" customWidth="1"/>
-    <col min="3" max="3" width="42" customWidth="1"/>
-    <col min="4" max="4" width="16" customWidth="1"/>
-    <col min="5" max="5" width="15" customWidth="1"/>
-    <col min="6" max="6" width="26" customWidth="1"/>
+    <col min="1" max="1" width="12" customWidth="1"/>
+    <col min="2" max="2" width="36" customWidth="1"/>
+    <col min="3" max="3" width="14" customWidth="1"/>
+    <col min="4" max="4" width="14" customWidth="1"/>
+    <col min="5" max="5" width="22" customWidth="1"/>
+    <col min="6" max="6" width="20" customWidth="1"/>
   </cols>
   <sheetData>
     ${rowXmls.join('\n    ')}
@@ -359,7 +367,7 @@ export function buildPurchaseOrderXlsxBytes(
     <mergeCell ref="D2:F2"/>
     <mergeCell ref="A3:F3"/>
   </mergeCells>
-  <pageMargins left="0.35" right="0.35" top="0.45" bottom="0.45" header="0.2" footer="0.2"/>
+  <pageMargins left="0.25" right="0.25" top="0.35" bottom="0.35" header="0.15" footer="0.15"/>
   <pageSetup paperSize="9" orientation="portrait" fitToWidth="1" fitToHeight="${fitToHeightVal}"/>
 </worksheet>`;
 
