@@ -371,7 +371,7 @@ export function StaffOrderPortal({ initialTenantId, initialDepartment, initialWa
     !isRequesterBlocked && (matchedRequester?.pinHash || staffDirectory.policy.requirePersonalPin)
   );
 
-  const [categoryFilter, setCategoryFilter] = useState<'all' | 'gloves' | 'dressings' | 'hygiene' | 'medical' | 'in_stock' | 'in_cart'>('all');
+  const [categoryFilter, setCategoryFilter] = useState<'all' | 'frequent' | 'gloves' | 'dressings' | 'hygiene' | 'medical' | 'in_stock' | 'in_cart'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [notes, setNotes] = useState('');
 
@@ -577,6 +577,97 @@ export function StaffOrderPortal({ initialTenantId, initialDepartment, initialWa
     });
   }, [hasRemoteStock, liveStock, selectedTenantId, activeWarehouse]);
 
+  const [orderHistoryVersion, setOrderHistoryVersion] = useState(0);
+
+  // Sync tenant orders from Firestore on load and on tenant change
+  useEffect(() => {
+    fetchOrdersFromFirestore(selectedTenantId)
+      .then(() => setOrderHistoryVersion((v) => v + 1))
+      .catch(console.warn);
+  }, [selectedTenantId]);
+
+  // Department's own past submissions (strictly isolated to active tenant)
+  const myDeptOrders = useMemo(() => {
+    return getTenantOrders(selectedTenantId).filter(
+      (o) =>
+        o.departmentName === selectedDepartmentName &&
+        (selectedTenantId === 'tenant-main-01' ? (!o.tenantId || o.tenantId === 'tenant-main-01') : o.tenantId === selectedTenantId)
+    );
+  }, [selectedTenantId, selectedDepartmentName, orderSuccessNumber, orderHistoryVersion]);
+
+  // 30-day per-item ordering statistics for the active department (hint-only; never pre-fills cart)
+  const deptMonthlyItemStats = useMemo(() => {
+    const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+    const nowMs = Date.now();
+    const cutoffMs = nowMs - THIRTY_DAYS_MS;
+
+    const acc = new Map<
+      string,
+      { totalQty: number; orderCount: number; lastOrderedAt: number; lastUnit: string }
+    >();
+
+    for (const order of myDeptOrders) {
+      const createdMs = new Date(order.createdAt).getTime();
+      if (!Number.isFinite(createdMs) || createdMs < cutoffMs) continue;
+
+      for (const it of order.items || []) {
+        const qty = Number(it.orderedQty);
+        if (!Number.isFinite(qty) || qty <= 0) continue;
+        const norm = normalizeProductName(it.name) || it.name.trim().toLowerCase();
+        if (!norm) continue;
+
+        const prev = acc.get(norm);
+        if (!prev) {
+          acc.set(norm, {
+            totalQty: qty,
+            orderCount: 1,
+            lastOrderedAt: createdMs,
+            lastUnit: it.orderedUnit || "יח'",
+          });
+        } else {
+          prev.totalQty += qty;
+          prev.orderCount += 1;
+          if (createdMs >= prev.lastOrderedAt) {
+            prev.lastOrderedAt = createdMs;
+            prev.lastUnit = it.orderedUnit || prev.lastUnit;
+          }
+        }
+      }
+    }
+
+    const stats = new Map<
+      string,
+      { avgQty: number; avgLabel: string; orderCount: number; lastOrderedAt: number; lastOrderedLabel: string; lastUnit: string }
+    >();
+
+    acc.forEach((v, key) => {
+      const avgQty = Math.round((v.totalQty / v.orderCount) * 10) / 10;
+      const avgLabel = Number.isInteger(avgQty) ? String(avgQty) : avgQty.toFixed(1);
+      const daysSince = Math.max(0, Math.floor((nowMs - v.lastOrderedAt) / (24 * 60 * 60 * 1000)));
+      const lastOrderedLabel =
+        daysSince === 0 ? 'הוזמן היום' : daysSince === 1 ? 'הוזמן אתמול' : `הוזמן לפני ${daysSince} ימים`;
+
+      stats.set(key, {
+        avgQty,
+        avgLabel,
+        orderCount: v.orderCount,
+        lastOrderedAt: v.lastOrderedAt,
+        lastOrderedLabel,
+        lastUnit: v.lastUnit,
+      });
+    });
+
+    return stats;
+  }, [myDeptOrders]);
+
+  const frequentItemsCount = useMemo(() => {
+    if (deptMonthlyItemStats.size === 0) return 0;
+    return inventoryItems.filter((p) => {
+      const norm = normalizeProductName(p.name) || p.name.trim().toLowerCase();
+      return deptMonthlyItemStats.has(norm);
+    }).length;
+  }, [inventoryItems, deptMonthlyItemStats]);
+
   // Filtered Products by Category & Search Query
   const filteredProducts = useMemo(() => {
     return inventoryItems.filter((p) => {
@@ -584,6 +675,9 @@ export function StaffOrderPortal({ initialTenantId, initialDepartment, initialWa
       if (categoryFilter === 'in_cart') {
         const inCartQty = cart[p.id]?.orderedQty || 0;
         if (inCartQty <= 0) return false;
+      } else if (categoryFilter === 'frequent') {
+        const norm = normalizeProductName(p.name) || p.name.trim().toLowerCase();
+        if (!deptMonthlyItemStats.has(norm)) return false;
       } else if (categoryFilter === 'in_stock') {
         if (p.currentStock <= 0) return false;
       } else if (categoryFilter !== 'all') {
@@ -604,7 +698,7 @@ export function StaffOrderPortal({ initialTenantId, initialDepartment, initialWa
 
       return true;
     });
-  }, [inventoryItems, categoryFilter, searchQuery, cart]);
+  }, [inventoryItems, categoryFilter, searchQuery, cart, deptMonthlyItemStats]);
 
   // Cart totals
   const cartItemsList: MultiTenantOrderItem[] = useMemo(() => {
@@ -722,28 +816,6 @@ export function StaffOrderPortal({ initialTenantId, initialDepartment, initialWa
     }
   };
 
-  const handleReorder = (pastOrder: any) => {
-    const newCart: Record<string, MultiTenantOrderItem> = {};
-    pastOrder.items.forEach((it: any) => {
-      const matchingProduct = inventoryItems.find((p) => p.name === it.name) || {
-        id: `prod-${it.name}`,
-        name: it.name,
-        unit: it.orderedUnit || "יח'",
-      };
-      newCart[matchingProduct.id] = {
-        id: `item-${matchingProduct.id}`,
-        productId: matchingProduct.id,
-        name: it.name,
-        orderedQty: it.orderedQty,
-        orderedUnit: it.orderedUnit || "יח'",
-      };
-    });
-    setCart(newCart);
-    setIsHistoryModalOpen(false);
-    setCategoryFilter('in_cart');
-    setIsCartOpen(true);
-  };
-
   const handleSubmitOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     setAccessError(null);
@@ -855,24 +927,6 @@ export function StaffOrderPortal({ initialTenantId, initialDepartment, initialWa
       setIsSubmitting(false);
     }
   };
-
-  const [orderHistoryVersion, setOrderHistoryVersion] = useState(0);
-
-  // Sync tenant orders from Firestore on load and on tenant change
-  useEffect(() => {
-    fetchOrdersFromFirestore(selectedTenantId)
-      .then(() => setOrderHistoryVersion((v) => v + 1))
-      .catch(console.warn);
-  }, [selectedTenantId]);
-
-  // Department's own past submissions (strictly isolated to active tenant)
-  const myDeptOrders = useMemo(() => {
-    return getTenantOrders(selectedTenantId).filter(
-      (o) =>
-        o.departmentName === selectedDepartmentName &&
-        (selectedTenantId === 'tenant-main-01' ? (!o.tenantId || o.tenantId === 'tenant-main-01') : o.tenantId === selectedTenantId)
-    );
-  }, [selectedTenantId, selectedDepartmentName, orderSuccessNumber, orderHistoryVersion]);
 
   const canDeleteFromPortal = Boolean(staffDirectory.policy.allowPortalOrderDelete);
 
@@ -1088,6 +1142,7 @@ export function StaffOrderPortal({ initialTenantId, initialDepartment, initialWa
             <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar text-xs">
               {[
                 { id: 'all', label: '🌟 הכל', count: inventoryItems.length },
+                { id: 'frequent', label: '⭐ הקבועים של המחלקה', count: frequentItemsCount },
                 { id: 'gloves', label: '🧤 כפפות ומיגון', count: inventoryItems.filter((i) => i.category === 'gloves').length },
                 { id: 'dressings', label: '🩹 חבישה וגאזות', count: inventoryItems.filter((i) => i.category === 'dressings').length },
                 { id: 'hygiene', label: '🧼 ספיגה והיגיינה', count: inventoryItems.filter((i) => i.category === 'hygiene').length },
@@ -1231,6 +1286,22 @@ export function StaffOrderPortal({ initialTenantId, initialDepartment, initialWa
           </div>
         )}
 
+        {/* Frequent Items Info Banner */}
+        {categoryFilter === 'frequent' && (
+          <div
+            className={`rounded-2xl border px-3.5 py-2.5 text-xs flex items-center gap-2 ${
+              isLight
+                ? 'bg-sky-50 border-sky-200 text-sky-900'
+                : 'bg-sky-950/40 border-sky-800/70 text-sky-200'
+            }`}
+          >
+            <span className="shrink-0">📋</span>
+            <span className="font-semibold">
+              פריטים שהוזמנו במחלקה ב-30 הימים האחרונים — יש לבדוק מלאי במחלקה ולהזין כמות ידנית.
+            </span>
+          </div>
+        )}
+
         {/* Product Cards List */}
         <div className="space-y-3 pt-0.5">
           {filteredProducts.length === 0 ? (
@@ -1264,6 +1335,8 @@ export function StaffOrderPortal({ initialTenantId, initialDepartment, initialWa
               const isSelected = inCartQty > 0;
               const isOutOfStock = product.currentStock <= 0;
               const isLowStock = product.currentStock > 0 && product.currentStock <= product.minThreshold;
+              const normProductName = normalizeProductName(product.name) || product.name.trim().toLowerCase();
+              const monthlyStat = deptMonthlyItemStats.get(normProductName);
 
               return (
                 <div
@@ -1411,6 +1484,23 @@ export function StaffOrderPortal({ initialTenantId, initialDepartment, initialWa
                             </span>
                           );
                         })()}
+
+                        {/* 30-day department average hint (read-only guidance, never pre-fills qty) */}
+                        {monthlyStat && (
+                          <span
+                            className={`inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded-lg border ${
+                              isLight
+                                ? 'bg-violet-50 text-violet-800 border-violet-200'
+                                : 'bg-violet-950/50 text-violet-300 border-violet-800/70'
+                            }`}
+                            title={`ממוצע מחלקתי מ-${monthlyStat.orderCount} הזמנות ב-30 הימים האחרונים`}
+                          >
+                            <span>📊</span>
+                            <span>
+                              ממוצע להזמנה (30 יום): {monthlyStat.avgLabel} {monthlyStat.lastUnit} • {monthlyStat.lastOrderedLabel}
+                            </span>
+                          </span>
+                        )}
                       </div>
 
                       {/* Unit Choice Toggle: Package vs Pieces (ONLY when packagingMode === 'both' or allows choice) */}
@@ -2342,7 +2432,7 @@ export function StaffOrderPortal({ initialTenantId, initialDepartment, initialWa
                     הזמנות קודמות של מחלקת {selectedDepartmentName}
                   </h3>
                   <p className={`text-xs ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
-                    {myDeptOrders.length} הזמנות שנשלחו למחסן
+                    {myDeptOrders.length} הזמנות שנשלחו למחסן • לצפייה ומעקב סטטוס בלבד
                   </p>
                 </div>
               </div>
@@ -2428,8 +2518,8 @@ export function StaffOrderPortal({ initialTenantId, initialDepartment, initialWa
                         ))}
                       </div>
 
-                      <div className={`flex gap-2 pt-2 border-t ${isLight ? 'border-slate-200' : 'border-slate-900'}`}>
-                        {canDeleteFromPortal && !order.printed && (
+                      {canDeleteFromPortal && !order.printed && (
+                        <div className={`flex gap-2 pt-2 border-t ${isLight ? 'border-slate-200' : 'border-slate-900'}`}>
                           <button
                             onClick={() => handleDeleteOrderFromPortal(order.id)}
                             className="py-2 px-3 bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 border border-rose-500/20 rounded-xl text-xs font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors shadow-xs"
@@ -2438,15 +2528,8 @@ export function StaffOrderPortal({ initialTenantId, initialDepartment, initialWa
                             <Trash2 className="w-3.5 h-3.5" />
                             <span>מחק</span>
                           </button>
-                        )}
-                        <button
-                          onClick={() => handleReorder(order)}
-                          className="flex-1 py-2 bg-indigo-600/90 hover:bg-indigo-600 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors shadow-xs"
-                        >
-                          <RotateCcw className="w-3.5 h-3.5" />
-                          <span>הזמן שוב (טען לסל) 🔁</span>
-                        </button>
-                      </div>
+                        </div>
+                      )}
                     </div>
                   );
                 })
