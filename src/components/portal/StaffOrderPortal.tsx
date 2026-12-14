@@ -33,6 +33,7 @@ import {
   checkRequesterOrderAccess,
   getLocalStaffDirectory,
   matchStaffMember,
+  normalizeDomainUsername,
   subscribeToStaffDirectory,
 } from '../../services/staffAccessService';
 import { getDbStock, saveDbStock, getDbDepartments, CANONICAL_DEPARTMENTS } from '../../services/unifiedDb';
@@ -349,14 +350,30 @@ export function StaffOrderPortal({ initialTenantId, initialDepartment, initialWa
     }
     return '';
   });
+  const getSavedRequesterKey = (tId: string) => `storeprint_portal_requester_username_v1_${tId}`;
+
   const [requesterName, setRequesterName] = useState<string>(() => {
     if (typeof window !== 'undefined') {
-      return localStorage.getItem('storeprint_portal_requester_name') || '';
+      return (
+        localStorage.getItem(getSavedRequesterKey(selectedTenantId)) ||
+        localStorage.getItem('storeprint_portal_requester_name') ||
+        ''
+      );
     }
     return '';
   });
   const [staffPin, setStaffPin] = useState('');
   const [accessError, setAccessError] = useState<string | null>(null);
+
+  // Reload saved username when tenant switches
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const tenantSaved =
+      localStorage.getItem(getSavedRequesterKey(selectedTenantId)) ||
+      localStorage.getItem('storeprint_portal_requester_name') ||
+      '';
+    setRequesterName(tenantSaved);
+  }, [selectedTenantId]);
 
   const activeStaffMembers = useMemo(
     () => staffDirectory.members.filter((m) => m.status === 'active'),
@@ -418,12 +435,34 @@ export function StaffOrderPortal({ initialTenantId, initialDepartment, initialWa
     }
   }, [selectedDepartmentName, selectedTenantId]);
 
-  // Save requester name
+  // Persist requester username locally on phone once verified (or when open mode allows any non-empty input)
   useEffect(() => {
-    if (requesterName && typeof window !== 'undefined') {
-      localStorage.setItem('storeprint_portal_requester_name', requesterName);
+    if (typeof window === 'undefined') return;
+    const raw = requesterName.trim();
+    if (!raw) return;
+    if (matchedRequester && matchedRequester.status === 'active') {
+      const toStore = matchedRequester.domainUsername || normalizeDomainUsername(raw) || raw;
+      localStorage.setItem(getSavedRequesterKey(selectedTenantId), toStore);
+      localStorage.setItem('storeprint_portal_requester_name', toStore);
+    } else if (!staffDirectory.policy.requireRegisteredStaff && !isRequesterBlocked) {
+      const cleaned = raw.includes('@') || raw.includes('\\') ? normalizeDomainUsername(raw) : raw;
+      if (cleaned) {
+        localStorage.setItem(getSavedRequesterKey(selectedTenantId), cleaned);
+        localStorage.setItem('storeprint_portal_requester_name', cleaned);
+      }
     }
-  }, [requesterName]);
+  }, [requesterName, matchedRequester, isRequesterBlocked, staffDirectory.policy.requireRegisteredStaff, selectedTenantId]);
+
+  const handleSwitchRequester = () => {
+    setRequesterName('');
+    setStaffPin('');
+    setAccessError(null);
+    if (typeof window !== 'undefined') {
+      localStorage.removeItem(getSavedRequesterKey(selectedTenantId));
+      localStorage.removeItem('storeprint_portal_requester_name');
+    }
+    setIsCartOpen(true);
+  };
 
   // Save patients count
   useEffect(() => {
@@ -825,8 +864,8 @@ export function StaffOrderPortal({ initialTenantId, initialDepartment, initialWa
       return;
     }
     if (!requesterName.trim()) {
-      setAccessError('נא להזין את שם המזמין/ה (איש קשר במחלקה)');
-      alert('נא להזין את שם המזמין/ה (איש קשר במחלקה)');
+      setAccessError('נא להזין שם משתמש בדומיין (החלק לפני @)');
+      alert('נא להזין שם משתמש בדומיין (החלק לפני @)');
       return;
     }
     if (!patientsCount.trim() || parseInt(patientsCount, 10) <= 0) {
@@ -875,8 +914,24 @@ export function StaffOrderPortal({ initialTenantId, initialDepartment, initialWa
         return;
       }
 
+      const resolvedDisplayName =
+        accessCheck.matchedMember?.fullName?.trim() ||
+        normalizeDomainUsername(requesterName) ||
+        requesterName.trim();
+
+      if (typeof window !== 'undefined') {
+        const savedLogin =
+          accessCheck.matchedMember?.domainUsername ||
+          normalizeDomainUsername(requesterName) ||
+          requesterName.trim();
+        if (savedLogin) {
+          localStorage.setItem(getSavedRequesterKey(selectedTenantId), savedLogin);
+          localStorage.setItem('storeprint_portal_requester_name', savedLogin);
+        }
+      }
+
       const formattedNotes = [
-        requesterName.trim() ? `שם מזמין/ה: ${requesterName.trim()}` : '',
+        resolvedDisplayName ? `שם מזמין/ה: ${resolvedDisplayName}` : '',
         notes.trim() ? notes.trim() : '',
       ]
         .filter(Boolean)
@@ -891,7 +946,7 @@ export function StaffOrderPortal({ initialTenantId, initialDepartment, initialWa
         items: cartItemsList,
         totalItemsCount: cartItemsList.length,
         notes: formattedNotes,
-        requesterName: requesterName.trim(),
+        requesterName: resolvedDisplayName,
         requesterStaffId: accessCheck.matchedMember?.id,
         patientsCount: patientsCount.trim() || '',
         status: 'NEW',
@@ -1187,6 +1242,40 @@ export function StaffOrderPortal({ initialTenantId, initialDepartment, initialWa
 
       {/* Main Shopping Area */}
       <main className="max-w-2xl mx-auto p-3 sm:p-4 space-y-3">
+        {/* Saved Verified Staff Identity Pill on Phone */}
+        {matchedRequester && matchedRequester.status === 'active' && (
+          <div
+            className={`rounded-2xl border px-3.5 py-2 flex items-center justify-between gap-2 text-xs ${
+              isLight
+                ? 'bg-emerald-50/90 border-emerald-200 text-emerald-900'
+                : 'bg-emerald-950/40 border-emerald-800/70 text-emerald-200'
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+              <span className="truncate font-bold">
+                מחובר כ: <strong className={isLight ? 'text-slate-900' : 'text-white'}>{matchedRequester.fullName}</strong>
+                {matchedRequester.domainUsername && (
+                  <span dir="ltr" className="font-mono text-[11px] opacity-80 mr-1.5">
+                    (@{matchedRequester.domainUsername})
+                  </span>
+                )}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handleSwitchRequester}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold shrink-0 cursor-pointer transition-colors ${
+                isLight
+                  ? 'bg-white border border-emerald-300 text-emerald-800 hover:bg-emerald-100'
+                  : 'bg-emerald-900/60 border border-emerald-700 text-emerald-200 hover:bg-emerald-800/80'
+              }`}
+            >
+              החלף משתמש
+            </button>
+          </div>
+        )}
+
         {(isRequesterBlocked || accessError) && (
           <div
             className={`rounded-2xl border-2 p-3.5 flex items-start gap-2.5 text-xs ${
@@ -1916,7 +2005,7 @@ export function StaffOrderPortal({ initialTenantId, initialDepartment, initialWa
                     }`}
                   >
                     <span>
-                      שם המזמין/ה (איש קשר במחלקה) <span className="text-rose-500">*</span>
+                      שם משתמש בדומיין (החלק לפני @) <span className="text-rose-500">*</span>
                     </span>
                     {staffDirectory.policy.requireRegisteredStaff && (
                       <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300">
@@ -1926,32 +2015,53 @@ export function StaffOrderPortal({ initialTenantId, initialDepartment, initialWa
                   </label>
                   <input
                     type="text"
-                    name="portal_requester_name"
-                    autoComplete="name"
+                    name="portal_requester_username"
+                    autoComplete="username"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    dir="ltr"
                     required
-                    list="portal-active-staff-list"
-                    placeholder="שם מלא / תפקיד"
+                    placeholder="לדוגמה: dana.cohen"
                     value={requesterName}
                     onChange={(e) => {
-                      setRequesterName(e.target.value);
+                      const rawVal = e.target.value;
+                      // Auto-strip @domain.com if user pasted full work email
+                      const nextVal = rawVal.includes('@') || rawVal.includes('\\')
+                        ? normalizeDomainUsername(rawVal)
+                        : rawVal;
+                      setRequesterName(nextVal);
                       setAccessError(null);
                     }}
-                    className={`w-full px-3.5 py-2.5 rounded-xl text-sm font-medium border focus:outline-none focus:ring-2 focus:ring-indigo-500/20 ${
+                    className={`w-full px-3.5 py-2.5 rounded-xl text-base sm:text-sm font-mono font-bold border focus:outline-none focus:ring-2 focus:ring-indigo-500/20 ${
                       isRequesterBlocked
                         ? isLight
                           ? 'bg-rose-50 border-rose-400 text-rose-900 placeholder-rose-400 focus:border-rose-600'
                           : 'bg-rose-950/40 border-rose-500 text-rose-100 placeholder-rose-400 focus:border-rose-400'
-                        : isLight
-                          ? 'bg-slate-50 border-slate-300 text-slate-900 placeholder-slate-400 focus:border-indigo-600'
-                          : 'bg-slate-950 border-slate-700 text-white placeholder-slate-500 focus:border-indigo-500'
+                        : matchedRequester && matchedRequester.status === 'active'
+                          ? isLight
+                            ? 'bg-emerald-50/70 border-emerald-400 text-emerald-950 focus:border-emerald-600'
+                            : 'bg-emerald-950/30 border-emerald-500/70 text-emerald-100 focus:border-emerald-400'
+                          : isLight
+                            ? 'bg-slate-50 border-slate-300 text-slate-900 placeholder-slate-400 focus:border-indigo-600'
+                            : 'bg-slate-950 border-slate-700 text-white placeholder-slate-500 focus:border-indigo-500'
                     }`}
                   />
-                  {activeStaffMembers.length > 0 && (
-                    <datalist id="portal-active-staff-list">
-                      {activeStaffMembers.map((member) => (
-                        <option key={member.id} value={member.fullName} />
-                      ))}
-                    </datalist>
+                  {matchedRequester && matchedRequester.status === 'active' && (
+                    <div
+                      className={`mt-2 p-2.5 rounded-xl border text-xs flex items-center justify-between gap-2 ${
+                        isLight
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                          : 'bg-emerald-950/40 border-emerald-800/70 text-emerald-200'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5 font-bold">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                        <span>
+                          מזוהה ומאושר: <strong>{matchedRequester.fullName}</strong> (נשמר בטלפון)
+                        </span>
+                      </span>
+                    </div>
                   )}
                   {staffDirectory.policy.requireRegisteredStaff &&
                     requesterName.trim() !== '' &&
@@ -1966,7 +2076,7 @@ export function StaffOrderPortal({ initialTenantId, initialDepartment, initialWa
                       >
                         <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
                         <span>
-                          הסניף פועל במצב עובדים מורשים בלבד: השם &quot;{requesterName.trim()}&quot; עדיין לא אושר ב&quot;צוות והרשאות&quot;.
+                          הסניף פועל במצב עובדים מורשים בלבד: שם המשתמש &quot;{normalizeDomainUsername(requesterName) || requesterName.trim()}&quot; עדיין לא אושר ב&quot;צוות והרשאות&quot;.
                         </span>
                       </div>
                     )}
@@ -2337,7 +2447,10 @@ export function StaffOrderPortal({ initialTenantId, initialDepartment, initialWa
             }`}>
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-slate-500 dark:text-slate-400">איש קשר / מזמין:</span>
-                <span className="font-black text-slate-900 dark:text-white">{requesterName}</span>
+                <span className="font-black text-slate-900 dark:text-white">
+                  {matchedRequester?.fullName || requesterName}
+                  {matchedRequester?.domainUsername ? ` (@${matchedRequester.domainUsername})` : ''}
+                </span>
               </div>
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-slate-500 dark:text-slate-400">מספר מטופלים במחלקה:</span>

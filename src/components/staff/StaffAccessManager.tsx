@@ -23,6 +23,7 @@ import {
   extractKnownRequestersFromOrders,
   fetchStaffDirectory,
   getLocalStaffDirectory,
+  normalizeDomainUsername,
   normalizeStaffName,
   quickBlockByName,
   subscribeToStaffDirectory,
@@ -59,6 +60,7 @@ export const StaffAccessManager: React.FC<StaffAccessManagerProps> = ({
   // Add / Edit modal form state
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [editingMemberId, setEditingMemberId] = useState<string | null>(null);
+  const [domainUsername, setDomainUsername] = useState('');
   const [fullName, setFullName] = useState('');
   const [aliasesInput, setAliasesInput] = useState('');
   const [roleTitle, setRoleTitle] = useState('');
@@ -67,6 +69,18 @@ export const StaffAccessManager: React.FC<StaffAccessManagerProps> = ({
   const [clearPin, setClearPin] = useState(false);
   const [memberStatus, setMemberStatus] = useState<'active' | 'blocked'>('active');
   const [blockedReason, setBlockedReason] = useState('');
+
+  // Inline / modal confirmations (avoids browser window.confirm issues in PWA/iframes)
+  const [deletingTarget, setDeletingTarget] = useState<StaffMember | null>(null);
+  const [dismissedRequesters, setDismissedRequesters] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(`storeprint_dismissed_requesters_v1_${tenantId}`);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
 
   // Quick block confirmation prompt inline
   const [blockingTarget, setBlockingTarget] = useState<{
@@ -105,6 +119,7 @@ export const StaffAccessManager: React.FC<StaffAccessManagerProps> = ({
 
   const resetForm = () => {
     setEditingMemberId(null);
+    setDomainUsername('');
     setFullName('');
     setAliasesInput('');
     setRoleTitle('');
@@ -126,6 +141,7 @@ export const StaffAccessManager: React.FC<StaffAccessManagerProps> = ({
 
   const openEditForm = (member: StaffMember) => {
     setEditingMemberId(member.id);
+    setDomainUsername(member.domainUsername || '');
     setFullName(member.fullName);
     setAliasesInput((member.aliases || []).join(', '));
     setRoleTitle(member.roleTitle || '');
@@ -139,8 +155,10 @@ export const StaffAccessManager: React.FC<StaffAccessManagerProps> = ({
 
   const handleSaveMember = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!fullName.trim()) {
-      showBanner('error', 'נא להזין שם מלא של העובד/ת');
+    const cleanedUsername = normalizeDomainUsername(domainUsername);
+    const cleanedFullName = fullName.trim() || cleanedUsername;
+    if (!cleanedFullName) {
+      showBanner('error', 'נא להזין שם משתמש בדומיין או שם מלא של העובד/ת');
       return;
     }
 
@@ -153,7 +171,8 @@ export const StaffAccessManager: React.FC<StaffAccessManagerProps> = ({
 
       const updated = await upsertStaffMember(tenantId, {
         id: editingMemberId || undefined,
-        fullName: fullName.trim(),
+        fullName: cleanedFullName,
+        domainUsername: cleanedUsername,
         aliases,
         roleTitle: roleTitle.trim(),
         departmentName: departmentName === 'הכל' ? '' : departmentName,
@@ -169,8 +188,8 @@ export const StaffAccessManager: React.FC<StaffAccessManagerProps> = ({
       showBanner(
         'success',
         memberStatus === 'blocked'
-          ? `העובד/ת "${fullName.trim()}" נשמר/ה כחסום מהזמנות וההרשאה עודכנה בענן.`
-          : `פרטי העובד/ת "${fullName.trim()}" נשמרו וסונכרנו לענן.`
+          ? `העובד/ת "${cleanedFullName}" נשמר/ה כחסום מהזמנות וההרשאה עודכנה בענן.`
+          : `פרטי העובד/ת "${cleanedFullName}"${cleanedUsername ? ` (@${cleanedUsername})` : ''} נשמרו וסונכרנו לענן.`
       );
     } catch (err: unknown) {
       showBanner('error', err instanceof Error ? err.message : 'שגיאה בשמירת פרטי העובד');
@@ -239,38 +258,42 @@ export const StaffAccessManager: React.FC<StaffAccessManagerProps> = ({
     }
   };
 
-  const handleDeleteMember = async (member: StaffMember) => {
-    if (!window.confirm(`למחוק את "${member.fullName}" מרשימת הצוות?\nלתשומת לבך: עובד חסום שמסומן כאן נמחק מהחסימה אם תסיר אותו.`)) {
-      return;
-    }
+  const dismissKnownRequester = (normalizedName: string) => {
+    if (!normalizedName) return;
+    setDismissedRequesters((prev) => {
+      if (prev.includes(normalizedName)) return prev;
+      const next = [...prev, normalizedName];
+      try {
+        localStorage.setItem(`storeprint_dismissed_requesters_v1_${tenantId}`, JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deletingTarget) return;
+    const member = deletingTarget;
     setIsSaving(true);
     try {
       const updated = await deleteStaffMember(tenantId, member.id);
       setDirectory(updated);
-      showBanner('success', `"${member.fullName}" הוסר מהרשימה.`);
-    } catch {
-      showBanner('error', 'שגיאה במחיקה');
+      const normName = normalizeStaffName(member.fullName);
+      if (normName) dismissKnownRequester(normName);
+      setDeletingTarget(null);
+      showBanner('success', `"${member.fullName}" נמחק מרשימת הצוות וסונכרן לענן.`);
+    } catch (err: unknown) {
+      showBanner('error', err instanceof Error ? `שגיאה במחיקה: ${err.message}` : 'שגיאה במחיקה');
     } finally {
       setIsSaving(false);
     }
   };
 
-  const handleApproveKnownRequester = async (name: string, dept: string) => {
-    setIsSaving(true);
-    try {
-      const updated = await upsertStaffMember(tenantId, {
-        fullName: name,
-        departmentName: dept,
-        status: 'active',
-        actorName,
-      });
-      setDirectory(updated);
-      showBanner('success', `"${name}" נוסף כעובד/ת פעיל/ה ומאושר/ת להזמנות.`);
-    } catch {
-      showBanner('error', 'שגיאה בהוספת העובד');
-    } finally {
-      setIsSaving(false);
-    }
+  const openApproveKnownRequesterModal = (name: string, dept: string) => {
+    resetForm();
+    setFullName(name);
+    setDepartmentName(dept && departments.includes(dept) ? dept : 'הכל');
+    setMemberStatus('active');
+    setIsFormOpen(true);
   };
 
   const handleImportAllRecentAsActive = async () => {
@@ -319,19 +342,23 @@ export const StaffAccessManager: React.FC<StaffAccessManagerProps> = ({
     return Array.from(map.values());
   }, [recentOrders, cloudOrders]);
 
-  const knownRequesters = useMemo(
-    () => extractKnownRequestersFromOrders(mergedRecentOrders, directory.members),
-    [mergedRecentOrders, directory.members]
-  );
+  const knownRequesters = useMemo(() => {
+    const dismissedSet = new Set(dismissedRequesters);
+    return extractKnownRequestersFromOrders(mergedRecentOrders, directory.members).filter(
+      (req) => !dismissedSet.has(req.normalizedName)
+    );
+  }, [mergedRecentOrders, directory.members, dismissedRequesters]);
 
   const filteredMembers = useMemo(() => {
     const q = normalizeStaffName(searchQuery);
+    const qUser = normalizeDomainUsername(searchQuery);
     return directory.members.filter((m) => {
       if (statusFilter === 'blocked' && m.status !== 'blocked') return false;
       if (statusFilter === 'active' && m.status !== 'active') return false;
-      if (!q) return true;
+      if (!q && !qUser) return true;
       const hay = [
         m.fullName,
+        m.domainUsername || '',
         ...(m.aliases || []),
         m.departmentName || '',
         m.roleTitle || '',
@@ -339,7 +366,7 @@ export const StaffAccessManager: React.FC<StaffAccessManagerProps> = ({
       ]
         .join(' ')
         .toLowerCase();
-      return hay.includes(q);
+      return (q && hay.includes(q)) || (qUser && hay.includes(qUser));
     });
   }, [directory.members, searchQuery, statusFilter]);
 
@@ -596,10 +623,10 @@ export const StaffAccessManager: React.FC<StaffAccessManagerProps> = ({
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
-                    onClick={() => handleApproveKnownRequester(req.name, req.lastDepartment)}
+                    onClick={() => openApproveKnownRequesterModal(req.name, req.lastDepartment)}
                     disabled={isSaving}
-                    title="הוסף כפעיל"
-                    className="p-2 rounded-xl bg-emerald-100 hover:bg-emerald-200 text-emerald-700 transition-colors"
+                    title="אשר והגדר שם משתמש בדומיין"
+                    className="p-2 rounded-xl bg-emerald-100 hover:bg-emerald-200 text-emerald-700 transition-colors cursor-pointer"
                   >
                     <UserCheck className="w-4 h-4" />
                   </button>
@@ -615,9 +642,18 @@ export const StaffAccessManager: React.FC<StaffAccessManagerProps> = ({
                     }
                     disabled={isSaving}
                     title="חסום עובד מהזמנות"
-                    className="p-2 rounded-xl bg-rose-100 hover:bg-rose-200 text-rose-700 transition-colors"
+                    className="p-2 rounded-xl bg-rose-100 hover:bg-rose-200 text-rose-700 transition-colors cursor-pointer"
                   >
                     <UserX className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => dismissKnownRequester(req.normalizedName)}
+                    disabled={isSaving}
+                    title="הסתר מרשימה זו"
+                    className="p-2 rounded-xl bg-slate-200/70 hover:bg-slate-300 text-slate-600 transition-colors cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
                   </button>
                 </div>
               </div>
@@ -684,6 +720,15 @@ export const StaffAccessManager: React.FC<StaffAccessManagerProps> = ({
                   <div className="space-y-1 min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="font-black text-slate-900 text-base">{member.fullName}</span>
+                      {member.domainUsername && (
+                        <span
+                          dir="ltr"
+                          className="text-xs font-mono font-bold px-2.5 py-0.5 rounded-full bg-sky-100 text-sky-800 border border-sky-200"
+                          title="שם משתמש בדומיין (לפני @)"
+                        >
+                          @{member.domainUsername}
+                        </span>
+                      )}
                       <span
                         className={`text-[11px] font-black px-2.5 py-0.5 rounded-full ${
                           isBlocked
@@ -765,12 +810,13 @@ export const StaffAccessManager: React.FC<StaffAccessManagerProps> = ({
 
                     <button
                       type="button"
-                      onClick={() => handleDeleteMember(member)}
+                      onClick={() => setDeletingTarget(member)}
                       disabled={isSaving}
-                      className="p-2 rounded-xl bg-white border border-slate-200 hover:bg-rose-50 hover:text-rose-600 text-slate-400 transition-colors"
-                      title="הסר מהרשימה"
+                      className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-white border border-rose-200 hover:bg-rose-50 text-rose-600 text-xs font-bold transition-colors cursor-pointer"
+                      title="מחק עובד מהרשימה"
                     >
-                      <Trash2 className="w-4 h-4" />
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>מחק</span>
                     </button>
                   </div>
                 </div>
@@ -800,7 +846,35 @@ export const StaffAccessManager: React.FC<StaffAccessManagerProps> = ({
 
             <form onSubmit={handleSaveMember} autoComplete="off" className="p-6 space-y-4">
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">שם מלא של העובד/ת *</label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  שם משתמש בדומיין (החלק לפני @) *
+                </label>
+                <input
+                  type="text"
+                  name="staff_member_domain_username"
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  dir="ltr"
+                  value={domainUsername}
+                  onChange={(e) => setDomainUsername(e.target.value)}
+                  placeholder="לדוגמה: dana.cohen (או הדביקו כתובת מייל מלאה)"
+                  className="w-full bg-sky-50/60 text-slate-900 placeholder:text-slate-400 border border-sky-200 rounded-xl px-3.5 py-2.5 text-sm font-mono font-bold outline-none focus:ring-2 focus:ring-sky-500"
+                />
+                {domainUsername.includes('@') || domainUsername.includes('\\') ? (
+                  <div className="text-[11px] text-sky-700 font-semibold mt-1">
+                    יישמר כשם משתמש: <span dir="ltr" className="font-mono font-black">@{normalizeDomainUsername(domainUsername)}</span>
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-slate-500 mt-1">
+                    העובד יזין שם משתמש זה באפליקציה (ללא @domain) ויישמר אוטומטית בטלפון שלו.
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">שם מלא לתצוגה והדפסה *</label>
                 <input
                   type="text"
                   name="staff_member_full_name"
@@ -959,6 +1033,62 @@ export const StaffAccessManager: React.FC<StaffAccessManagerProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+      {/* Delete Member Confirmation Modal */}
+      {deletingTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white text-slate-900 rounded-3xl border border-rose-200 w-full max-w-md shadow-2xl overflow-hidden animate-in zoom-in-95 duration-150">
+            <div className="px-6 py-4 bg-rose-600 text-white flex items-center justify-between">
+              <div className="font-black text-base flex items-center gap-2">
+                <Trash2 className="w-5 h-5" />
+                <span>מחיקת עובד מהרשימה</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeletingTarget(null)}
+                className="text-rose-100 hover:text-white p-1 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-6 space-y-4">
+              <p className="text-sm text-slate-700 leading-relaxed">
+                האם למחוק לצמיתות את{' '}
+                <strong className="text-slate-900">{deletingTarget.fullName}</strong>
+                {deletingTarget.domainUsername ? (
+                  <>
+                    {' '}
+                    (<span dir="ltr" className="font-mono font-bold text-sky-700">@{deletingTarget.domainUsername}</span>)
+                  </>
+                ) : null}{' '}
+                מרשימת הצוות?
+              </p>
+              {deletingTarget.status === 'blocked' && (
+                <div className="text-xs bg-amber-50 border border-amber-200 text-amber-900 rounded-xl p-3">
+                  שים לב: עובד זה מסומן כחסום. אם מצב &quot;עובדים מורשים בלבד&quot; כבוי, מחיקתו תסיר את החסימה שלו.
+                </div>
+              )}
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setDeletingTarget(null)}
+                  disabled={isSaving}
+                  className="px-4 py-2 rounded-xl border border-slate-200 text-slate-600 text-sm font-bold hover:bg-slate-50 cursor-pointer"
+                >
+                  ביטול
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmDelete}
+                  disabled={isSaving}
+                  className="px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-black shadow-sm cursor-pointer disabled:opacity-50"
+                >
+                  {isSaving ? 'מוחק...' : 'מחק עובד'}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

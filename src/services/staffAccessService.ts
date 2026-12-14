@@ -33,6 +33,22 @@ export interface StaffAccessCheckResult {
   requiresPin?: boolean;
 }
 
+export function normalizeDomainUsername(raw?: string | null): string {
+  if (!raw) return '';
+  let cleaned = raw.trim().toLowerCase();
+  if (!cleaned) return '';
+  // If user pasted DOMAIN\username, keep part after backslash
+  if (cleaned.includes('\\')) {
+    cleaned = cleaned.split('\\').pop() || '';
+  }
+  // If user pasted full email (user@domain.co.il), keep only the part before @
+  const atIdx = cleaned.indexOf('@');
+  if (atIdx >= 0) {
+    cleaned = cleaned.slice(0, atIdx);
+  }
+  return cleaned.replace(/\s+/g, '').trim();
+}
+
 export function normalizeStaffName(name?: string | null): string {
   if (!name) return '';
   return name
@@ -76,6 +92,9 @@ function sanitizeMemberForStorage(member: StaffMember): Record<string, unknown> 
     updatedAt: member.updatedAt || new Date().toISOString(),
   };
 
+  if (member.domainUsername && normalizeDomainUsername(member.domainUsername)) {
+    clean.domainUsername = normalizeDomainUsername(member.domainUsername);
+  }
   if (Array.isArray(member.aliases) && member.aliases.length > 0) {
     clean.aliases = member.aliases.map((a) => a.trim()).filter(Boolean);
   }
@@ -110,6 +129,7 @@ function hydrateDirectory(tenantId: string, raw?: Partial<StaffDirectory> | null
         .map((m) => ({
           ...m,
           tenantId: m.tenantId || tenantId,
+          domainUsername: m.domainUsername ? normalizeDomainUsername(m.domainUsername) : undefined,
           normalizedName: m.normalizedName || normalizeStaffName(m.fullName),
           status: m.status === 'blocked' ? 'blocked' : 'active',
         }))
@@ -241,8 +261,9 @@ export function matchStaffMember(
     if (byId) return byId;
   }
 
+  const normDomainInput = normalizeDomainUsername(inputName);
   const normInput = normalizeStaffName(inputName);
-  if (!normInput) return undefined;
+  if (!normInput && !normDomainInput) return undefined;
   const sortedInputKey = getSortedNameKey(normInput);
 
   // Prefer blocked entries if a conflict ever exists, otherwise first match
@@ -252,6 +273,16 @@ export function matchStaffMember(
     return 0;
   });
 
+  // 1. Exact domain username match first (before @, case-insensitive)
+  if (normDomainInput) {
+    for (const member of orderedMembers) {
+      if (member.domainUsername && normalizeDomainUsername(member.domainUsername) === normDomainInput) {
+        return member;
+      }
+    }
+  }
+
+  // 2. Fallback: fullName & aliases matching (backward compatibility & block protection)
   for (const member of orderedMembers) {
     const candidates = [member.fullName, ...(member.aliases || [])];
     for (const candidate of candidates) {
@@ -306,7 +337,7 @@ export async function checkRequesterOrderAccess(params: {
     return {
       allowed: false,
       reason: 'missing_name',
-      message: 'נא להזין שם מלא של המזמין/ה כדי לשלוח הזמנה.',
+      message: 'נא להזין שם משתמש בדומיין (לפני @) כדי לשלוח הזמנה.',
     };
   }
 
@@ -314,7 +345,7 @@ export async function checkRequesterOrderAccess(params: {
     return {
       allowed: false,
       reason: 'not_registered',
-      message: 'המחסן פועל במצב עובדים מאושרים בלבד. שמך לא נמצא ברשימת המזמינים המורשים בסניף זה.',
+      message: 'המחסן פועל במצב עובדים מורשים בלבד. שם המשתמש שלך לא אושר ברשימת העובדים של הסניף.',
     };
   }
 
@@ -388,6 +419,7 @@ export async function upsertStaffMember(
   input: {
     id?: string;
     fullName: string;
+    domainUsername?: string;
     aliases?: string[];
     departmentName?: string;
     roleTitle?: string;
@@ -401,14 +433,29 @@ export async function upsertStaffMember(
 ): Promise<StaffDirectory> {
   const dir = await fetchStaffDirectory(tenantId);
   const now = new Date().toISOString();
-  const trimmedName = input.fullName.trim();
-  if (!trimmedName) throw new Error('שם העובד הוא שדה חובה');
+  const normDomain = input.domainUsername !== undefined ? normalizeDomainUsername(input.domainUsername) : undefined;
+  const trimmedName = input.fullName.trim() || normDomain || '';
+  if (!trimmedName) throw new Error('נא להזין שם עובד או שם משתמש בדומיין');
 
   const existingIdx = input.id
     ? dir.members.findIndex((m) => m.id === input.id)
-    : dir.members.findIndex((m) => normalizeStaffName(m.fullName) === normalizeStaffName(trimmedName));
+    : dir.members.findIndex(
+        (m) =>
+          (normDomain && m.domainUsername && normalizeDomainUsername(m.domainUsername) === normDomain) ||
+          normalizeStaffName(m.fullName) === normalizeStaffName(trimmedName)
+      );
 
   const existing = existingIdx >= 0 ? dir.members[existingIdx] : undefined;
+
+  if (normDomain) {
+    const duplicate = dir.members.find(
+      (m) => m.id !== existing?.id && m.domainUsername && normalizeDomainUsername(m.domainUsername) === normDomain
+    );
+    if (duplicate) {
+      throw new Error(`שם המשתמש "${normDomain}" כבר משויך לעובד "${duplicate.fullName}".`);
+    }
+  }
+
   let pinHash = input.clearPin ? undefined : existing?.pinHash;
   if (input.plainPin && input.plainPin.trim()) {
     pinHash = await hashSecret(input.plainPin.trim());
@@ -419,6 +466,7 @@ export async function upsertStaffMember(
     id: existing?.id || `staff-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     tenantId,
     fullName: trimmedName,
+    domainUsername: input.domainUsername !== undefined ? normDomain || undefined : existing?.domainUsername,
     normalizedName: normalizeStaffName(trimmedName),
     aliases: input.aliases !== undefined
       ? input.aliases.map((a) => a.trim()).filter(Boolean)

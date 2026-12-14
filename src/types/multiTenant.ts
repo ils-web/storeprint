@@ -142,6 +142,7 @@ export interface StaffMember {
   id: string;
   tenantId: string;
   fullName: string;
+  domainUsername?: string;
   normalizedName?: string;
   aliases?: string[];
   departmentName?: string;
